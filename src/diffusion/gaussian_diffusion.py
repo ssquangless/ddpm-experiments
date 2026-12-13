@@ -16,6 +16,10 @@ class GaussianDiffusion:
         self.sqrt_abar = self.abar.sqrt()
         self.sqrt_1m_abar = (1 - self.abar).sqrt()
         self.post_var = f32(s["post_var"])
+        # hệ số trung bình posterior q(x_{t-1}|x_t, x0): mean = post_c0*x0 + post_ct*x_t (dùng khi clip_x0=True)
+        prev = torch.cat([torch.ones(1, dtype=torch.float64), s["abar"][:-1]])
+        self.post_c0 = f32(s["betas"] * prev.sqrt() / (1 - s["abar"]))
+        self.post_ct = f32((1 - prev) * s["alphas"].sqrt() / (1 - s["abar"]))
 
     @classmethod
     def from_cfg(cls, cfg, device="cpu"):
@@ -59,10 +63,12 @@ class GaussianDiffusion:
 
     # ---------- Lấy mẫu ancestral ----------
     @torch.no_grad()
-    def p_sample_loop(self, net, n=None, x_t=None, t_start=None, record=(), sigma="beta", amp=None):
+    def p_sample_loop(self, net, n=None, x_t=None, t_start=None, record=(), sigma="beta", amp=None,
+                      clip_x0=False):
         """
         n: số ảnh (nếu x_t=None thì bắt đầu từ nhiễu thuần); x_t, t_start: điểm bắt đầu tùy chọn.
         record: các chỉ số t cần lưu (x_t, x0_hat). sigma: 'beta' (sigma^2=beta_t) hoặc 'tilde'.
+        clip_x0: True -> kẹp x0_hat vào [-1,1] rồi tính trung bình posterior (cách lấy mẫu của notebook LSUN).
         Trả về (ảnh trong [-1,1], dict các bước đã ghi).
         """
         t_start = self.T - 1 if t_start is None else t_start
@@ -73,9 +79,13 @@ class GaussianDiffusion:
             t = torch.full((x.shape[0],), i, device=self.device, dtype=torch.long)
             with torch.autocast("cuda", dtype=torch.float16, enabled=self._amp(amp)):
                 eps = net(x, t).float()
-            mean = (x - self.betas[i] / self.sqrt_1m_abar[i] * eps) / self.sqrt_alphas[i]
-            if i in record:
+            if clip_x0 or i in record:
                 x0_hat = ((x - self.sqrt_1m_abar[i] * eps) / self.sqrt_abar[i]).clamp(-1, 1)
+            if clip_x0:
+                mean = self.post_c0[i] * x0_hat + self.post_ct[i] * x
+            else:
+                mean = (x - self.betas[i] / self.sqrt_1m_abar[i] * eps) / self.sqrt_alphas[i]
+            if i in record:
                 rec[i] = (x.clamp(-1, 1).cpu(), x0_hat.cpu())
             if i > 0:
                 var = self.betas[i] if sigma == "beta" else self.post_var[i]
