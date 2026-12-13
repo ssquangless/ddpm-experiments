@@ -1,2 +1,5 @@
 
 print_tree.py
+.venv/
+weight/
+data/
